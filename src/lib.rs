@@ -12,7 +12,11 @@ use aidoku::{
 	prelude::*,
 };
 
+mod models;
+use models::ApiChapter;
+
 const BASE_URL: &str = "https://luacomic.org";
+const API_URL: &str = "https://api.luacomic.org";
 
 struct LuaComic;
 
@@ -117,9 +121,9 @@ impl Source for LuaComic {
 		needs_chapters: bool,
 	) -> Result<Manga> {
 		let url = format!("{}{}", BASE_URL, manga.key);
-		let html = Request::get(&url)?.html()?;
-
+		
 		if needs_details {
+			let html = Request::get(&url)?.html()?;
 			manga.title = html.select_first("h1.text-foreground").and_then(|e| e.text()).unwrap_or(manga.title);
 			
 			let raw_cover = html.select_first("div.rounded.overflow-hidden img").and_then(|e| e.attr("abs:src")).unwrap_or_default();
@@ -156,41 +160,49 @@ impl Source for LuaComic {
 		}
 
 		if needs_chapters {
-			let chapters: Vec<Chapter> = html
-				.select("[id*='content-chapters_list'] a, div.space-y-4 a")
-				.into_iter()
-				.flatten()
-				.filter_map(|el: Element| {
-					let url = el.attr("abs:href")?;
-					if url.is_empty() { return None; }
-					
-					let title = el.select_first("span.font-medium")?.text()?;
-					let date_str = el.select_first("span.text-muted-foreground")?.text()?;
-					
-					let date_uploaded = parse_date(&date_str, "MM/dd/yyyy").unwrap_or_default() as i64;
-					
-					let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
-					
-					let chapter_number = title
-						.to_lowercase()
-						.split("chapter ")
-						.nth(1)
-						.and_then(|s: &str| s.split_whitespace().next())
-						.and_then(|s: &str| s.parse::<f32>().ok())
-						.unwrap_or_default();
-
-					Some(Chapter {
-						key,
-						title: Some(title),
-						chapter_number: Some(chapter_number),
-						date_uploaded: Some(date_uploaded),
-						url: Some(url),
-						..Default::default()
-					})
-				})
-				.collect();
+			let slug = manga.key.replace("/series/", "");
+			let api_url = format!("{}/chapter/all/{}", API_URL, slug);
 			
-			manga.chapters = Some(chapters);
+			if let Ok(response) = Request::get(&api_url)?.json_owned::<Vec<ApiChapter>>() {
+				let chapters: Vec<Chapter> = response
+					.into_iter()
+					.map(|ch| {
+						let key = format!("{}/{}", manga.key, ch.chapter_slug);
+						let url = format!("{}{}", BASE_URL, key);
+						
+						let chapter_number = ch.chapter_name
+							.to_lowercase()
+							.replace("chapter ", "")
+							.parse::<f32>()
+							.unwrap_or_default();
+
+						// Parse ISO 8601 date (2026-02-17T16:06:35.346Z)
+						let date_str = ch.created_at.split('T').next().unwrap_or("");
+						let date_uploaded = parse_date(date_str, "yyyy-MM-dd").unwrap_or_default();
+
+						let title = if let Some(t) = ch.chapter_title {
+							if t.is_empty() { 
+								Some(ch.chapter_name)
+							} else {
+								Some(t)
+							}
+						} else {
+							Some(ch.chapter_name)
+						};
+
+						Chapter {
+							key,
+							title,
+							chapter_number: Some(chapter_number),
+							date_uploaded: Some(date_uploaded as i64),
+							url: Some(url),
+							..Default::default()
+						}
+					})
+					.collect();
+				
+				manga.chapters = Some(chapters);
+			}
 		}
 
 		Ok(manga)
@@ -200,13 +212,40 @@ impl Source for LuaComic {
 		let url = format!("{}{}", BASE_URL, chapter.key);
 		let response = Request::get(&url)?.string()?;
 		
+		let html = Html::parse(response.as_bytes())?;
+		
+		// First try: link[rel="preload"][as="image"]
+		// This seems to be the most reliable way for the current Next.js SSR/SSG structure
+		let mut pages: Vec<Page> = html.select("link[rel='preload'][as='image']")
+			.into_iter()
+			.flatten()
+			.filter_map(|el| {
+				let url = el.attr("href")?;
+				if url.is_empty() { return None; }
+				// Filter out non-chapter images like logo/icon if possible, but usually chapter images are the bulk
+				if url.contains("/uploads/series/") || url.contains("media.luacomic.org") {
+					Some(Page {
+						content: PageContent::url(Self::get_clean_cover_url(url)),
+						..Default::default()
+					})
+				} else {
+					None
+				}
+			})
+			.collect();
+
+		if !pages.is_empty() {
+			return Ok(pages);
+		}
+
+		// Fallback: Original JSON extraction logic (kept just in case, but cleaned up)
 		let marker = r#""chapter_data":{"images":["#;
 		if let Some(start_idx) = response.find(marker) {
 			let array_start = start_idx + marker.len();
 			if let Some(array_end) = response[array_start..].find("]") {
 				let json_array = &response[array_start..array_start + array_end];
 				
-				let pages = json_array.split(',')
+				pages = json_array.split(',')
 					.filter_map(|s: &str| {
 						let clean = s.trim().trim_matches('"').replace("\\", "");
 						if clean.is_empty() { return None; }
@@ -216,12 +255,14 @@ impl Source for LuaComic {
 						})
 					})
 					.collect();
-				return Ok(pages);
+				if !pages.is_empty() {
+					return Ok(pages);
+				}
 			}
 		}
 
-		let html = Html::parse(response.as_bytes())?;
-		let pages = html.select("div.flex.flex-col.justify-center.items-center > img")
+		// Fallback 2: img tags in div (older structure)
+		pages = html.select("div.flex.flex-col.justify-center.items-center > img")
 			.into_iter()
 			.flatten()
 			.filter_map(|el: Element| {
