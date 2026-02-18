@@ -1,0 +1,371 @@
+#![no_std]
+use aidoku::{
+	Chapter, DeepLinkHandler, DeepLinkResult, FilterValue, Home, HomeComponent, HomeComponentValue,
+	HomeLayout, Listing, ListingProvider, Manga, MangaPageResult, MangaStatus, MangaWithChapter,
+	Page, PageContent, Result, Source,
+	alloc::{String, Vec, string::ToString, vec},
+	imports::{
+		html::{Element, Html},
+		net::{Request, TimeUnit, set_rate_limit},
+		std::parse_date,
+	},
+	prelude::*,
+};
+
+const BASE_URL: &str = "https://luacomic.org";
+
+struct LuaComic;
+
+impl Source for LuaComic {
+	fn new() -> Self {
+		set_rate_limit(2, 1, TimeUnit::Seconds);
+		Self
+	}
+
+	fn get_search_manga_list(
+		&self,
+		query: Option<String>,
+		page: i32,
+		_filters: Vec<FilterValue>,
+	) -> Result<MangaPageResult> {
+		let url = if let Some(q) = query {
+			format!("{BASE_URL}/series?search={}", q)
+		} else {
+			format!("{BASE_URL}/series?page={}", page)
+		};
+
+		let html = Request::get(&url)?.html()?;
+		
+		let entries = html
+			.select("div.grid > div")
+			.into_iter()
+			.flatten()
+			.filter_map(|el: Element| {
+				let link_node = el.select_first("a[href^='/series/']");
+				let url = link_node?.attr("abs:href")?;
+				if url.is_empty() { return None; }
+				
+				let title = el.select_first("h5")?.text()?;
+				if title.is_empty() { return None; }
+
+				let cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+				
+				let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
+
+				Some(Manga {
+					key,
+					title,
+					cover: Some(cover),
+					url: Some(url),
+					..Default::default()
+				})
+			})
+			.collect();
+
+		Ok(MangaPageResult {
+			entries,
+			has_next_page: false,
+		})
+	}
+
+	fn get_manga_update(
+		&self,
+		mut manga: Manga,
+		needs_details: bool,
+		needs_chapters: bool,
+	) -> Result<Manga> {
+		let url = format!("{}{}", BASE_URL, manga.key);
+		let html = Request::get(&url)?.html()?;
+
+		if needs_details {
+			manga.title = html.select_first("h1.text-foreground").and_then(|e| e.text()).unwrap_or(manga.title);
+			manga.cover = html.select_first("div.rounded.overflow-hidden img").and_then(|e| e.attr("abs:src"));
+			manga.description = html.select_first("meta[name='description']").and_then(|e| e.attr("content"));
+			
+			let status_str = html.select_first("span.uppercase").and_then(|e| e.text()).unwrap_or_default();
+			manga.status = match status_str.to_lowercase().as_str() {
+				"ongoing" => MangaStatus::Ongoing,
+				"completed" => MangaStatus::Completed,
+				"hiatus" => MangaStatus::Hiatus,
+				_ => MangaStatus::Unknown,
+			};
+
+			if let Some(details_box) = html.select_first("div.space-y-2.rounded.p-5") {
+				let author = details_box.select("div.flex.justify-between")
+					.into_iter()
+					.flatten()
+					.filter_map(|div: Element| {
+						let label = div.select_first("span.text-muted-foreground:first-child")?.text()?;
+						if label.contains("Author") {
+							Some(div.select_first("span:last-child")?.text()?)
+						} else {
+							None
+						}
+					})
+					.next();
+				
+				if let Some(auth) = author {
+					manga.authors = Some(vec![auth]);
+				}
+			}
+		}
+
+		if needs_chapters {
+			let chapters: Vec<Chapter> = html
+				.select("[id*='content-chapters_list'] a, div.space-y-4 a")
+				.into_iter()
+				.flatten()
+				.filter_map(|el: Element| {
+					let url = el.attr("abs:href")?;
+					if url.is_empty() { return None; }
+					
+					let title = el.select_first("span.font-medium")?.text()?;
+					let date_str = el.select_first("span.text-muted-foreground")?.text()?;
+					
+					let date_uploaded = parse_date(&date_str, "MM/dd/yyyy").unwrap_or_default() as i64;
+					
+					let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
+					
+					let chapter_number = title
+						.to_lowercase()
+						.split("chapter ")
+						.nth(1)
+						.and_then(|s: &str| s.split_whitespace().next())
+						.and_then(|s: &str| s.parse::<f32>().ok())
+						.unwrap_or_default();
+
+					Some(Chapter {
+						key,
+						title: Some(title),
+						chapter_number: Some(chapter_number),
+						date_uploaded: Some(date_uploaded),
+						url: Some(url),
+						..Default::default()
+					})
+				})
+				.collect();
+			
+			manga.chapters = Some(chapters);
+		}
+
+		Ok(manga)
+	}
+
+	fn get_page_list(&self, _manga: Manga, chapter: Chapter) -> Result<Vec<Page>> {
+		let url = format!("{}{}", BASE_URL, chapter.key);
+		let response = Request::get(&url)?.string()?;
+		
+		let marker = r#""chapter_data":{"images":["#;
+		if let Some(start_idx) = response.find(marker) {
+			let array_start = start_idx + marker.len();
+			if let Some(array_end) = response[array_start..].find("]") {
+				let json_array = &response[array_start..array_start + array_end];
+				
+				let pages = json_array.split(',')
+					.filter_map(|s: &str| {
+						let clean = s.trim().trim_matches('"').replace("\\", "");
+						if clean.is_empty() { return None; }
+						Some(Page {
+							content: PageContent::url(clean),
+							..Default::default()
+						})
+					})
+					.collect();
+				return Ok(pages);
+			}
+		}
+
+		let html = Html::parse(response.as_bytes())?;
+		let pages = html.select("div.flex.flex-col.justify-center.items-center > img")
+			.into_iter()
+			.flatten()
+			.filter_map(|el: Element| {
+				let url = el.attr("src").unwrap_or_default();
+				let data_src = el.attr("data-src").unwrap_or_default();
+				
+				let final_url = if url.is_empty() || url.starts_with("data:") {
+					data_src
+				} else {
+					url
+				};
+				
+				if final_url.is_empty() { return None; }
+				
+				Some(Page {
+					content: PageContent::url(final_url),
+					..Default::default()
+				})
+			})
+			.collect();
+
+		Ok(pages)
+	}
+}
+
+impl Home for LuaComic {
+	fn get_home(&self) -> Result<HomeLayout> {
+		let html = Request::get(BASE_URL)?.html()?;
+		let mut components = Vec::new();
+
+		fn parse_grid(container: Element) -> Vec<Manga> {
+			container
+				.select("div.grid > div")
+				.into_iter()
+				.flatten()
+				.filter_map(|el: Element| {
+					let link = el.select_first("a");
+					let url = link?.attr("abs:href")?;
+					let title = el.select_first("h5")?.text()?;
+					let cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+					
+					if url.is_empty() || title.is_empty() { return None; }
+					
+					let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
+
+					Some(Manga {
+						key,
+						title,
+						cover: Some(cover),
+						url: Some(url),
+						..Default::default()
+					})
+				})
+				.collect()
+		}
+
+		if let Some(sections) = html.select("div.col-span-12.rounded.space-y-4.container") {
+			for section in sections {
+				let section_node = section;
+				
+				let header = section_node.select_first("h1").and_then(|e| e.text()).unwrap_or_default();
+				
+				if header.contains("Editor's choice") {
+					let entries = parse_grid(section_node);
+					components.push(HomeComponent {
+						title: Some("Editor's Choice".into()),
+						subtitle: None,
+						value: HomeComponentValue::Scroller {
+							entries: entries.into_iter().map(Into::into).collect(),
+							listing: Some(Listing {
+								id: "EditorsChoice".into(),
+								name: "Editor's Choice".into(),
+								..Default::default()
+							})
+						},
+					});
+				} else if header.contains("Latest Updates") {
+					let entries = section_node
+						.select("div.grid > div")
+						.into_iter()
+						.flatten()
+						.filter_map(|el: Element| {
+							let link = el.select_first("a");
+							let manga_url = link?.attr("abs:href")?;
+							let manga_title = el.select_first("h5")?.text()?;
+							let cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+							
+							if manga_url.is_empty() { return None; }
+							
+							let manga_key = manga_url.strip_prefix(BASE_URL).unwrap_or(&manga_url).to_string();
+							let manga = Manga {
+								key: manga_key,
+								title: manga_title,
+								cover: Some(cover),
+								url: Some(manga_url.clone()),
+								..Default::default()
+							};
+
+							if let Some(chapter_node) = el.select_first("div.space-y-2.pt-2 a") {
+								let href = chapter_node.attr("href").unwrap_or_default();
+								if !href.is_empty() {
+									let chapter_url = chapter_node.attr("abs:href")?;
+									let chapter_title = chapter_node.select_first("span").and_then(|e| e.text()).unwrap_or_default();
+									let date_str = chapter_node.select_first("span.text-muted-foreground").and_then(|e| e.text()).unwrap_or_default();
+									let date_uploaded = parse_date(&date_str, "MM/dd/yyyy").unwrap_or_default();
+									
+									let chapter_key = chapter_url.strip_prefix(BASE_URL).unwrap_or(&chapter_url).to_string();
+									
+									let chapter_number = chapter_title
+										.to_lowercase()
+										.split("chapter ")
+										.nth(1)
+										.and_then(|s: &str| s.split_whitespace().next())
+										.and_then(|s: &str| s.parse::<f32>().ok())
+										.unwrap_or_default();
+
+									return Some(MangaWithChapter {
+										manga,
+										chapter: Chapter {
+											key: chapter_key,
+											title: Some(chapter_title),
+											chapter_number: Some(chapter_number),
+											date_uploaded: Some(date_uploaded),
+											url: Some(chapter_url),
+											..Default::default()
+										}
+									});
+								}
+							}
+							
+							None
+						})
+						.collect();
+
+					components.push(HomeComponent {
+						title: Some("Latest Updates".into()),
+						subtitle: None,
+						value: HomeComponentValue::MangaChapterList {
+							page_size: None,
+							entries,
+							listing: Some(Listing {
+								id: "Latest".into(),
+								name: "Latest Updates".into(),
+								..Default::default()
+							})
+						},
+					});
+				}
+			}
+		}
+
+		Ok(HomeLayout { components })
+	}
+}
+
+impl ListingProvider for LuaComic {
+	fn get_manga_list(&self, listing: Listing, page: i32) -> Result<MangaPageResult> {
+		let _url = match listing.id.as_str() {
+			"Latest" => format!("{BASE_URL}/series?page={}&sort=latest", page),
+			"EditorsChoice" => format!("{BASE_URL}/series?page={}&sort=popular", page),
+			_ => format!("{BASE_URL}/series?page={}", page),
+		};
+		
+		self.get_search_manga_list(None, page, vec![])
+	}
+}
+
+impl DeepLinkHandler for LuaComic {
+	fn handle_deep_link(&self, url: String) -> Result<Option<DeepLinkResult>> {
+		let key = url.strip_prefix(BASE_URL).unwrap_or(&url);
+		
+		if key.contains("/chapter-") || key.split('/').count() > 3 {
+			let parts: Vec<&str> = key.split('/').collect();
+			if parts.len() >= 4 && parts[1] == "series" {
+				let manga_key = format!("/series/{}", parts[2]);
+				let chapter_key = key.to_string();
+				return Ok(Some(DeepLinkResult::Chapter {
+					manga_key,
+					key: chapter_key,
+				}));
+			}
+		} else if key.starts_with("/series/") {
+			return Ok(Some(DeepLinkResult::Manga {
+				key: key.to_string(),
+			}));
+		}
+
+		Ok(None)
+	}
+}
+
+register_source!(LuaComic, Home, ListingProvider, DeepLinkHandler);

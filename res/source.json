@@ -1,0 +1,22 @@
+{
+	"info": {
+		"id": "en.luacomics",
+		"name": "Lua Comic",
+		"version": 1,
+		"url": "https://luacomic.org",
+		"contentRating": 0,
+		"languages": [
+			"en"
+		]
+	},
+	"listings": [
+		{
+			"id": "Latest",
+			"name": "Latest Updates"
+		},
+		{
+			"id": "EditorsChoice",
+			"name": "Editor's Choice"
+		}
+	]
+}
