@@ -13,7 +13,7 @@ use aidoku::{
 };
 
 mod models;
-use models::ApiChapter;
+use models::{ApiChapter, SeriesResponse};
 
 const BASE_URL: &str = "https://luacomic.org";
 const API_URL: &str = "https://api.luacomic.org";
@@ -66,51 +66,87 @@ impl Source for LuaComic {
 		&self,
 		query: Option<String>,
 		page: i32,
-		_filters: Vec<FilterValue>,
+		filters: Vec<FilterValue>,
 	) -> Result<MangaPageResult> {
-		let url = if let Some(q) = query {
-			format!("{BASE_URL}/series?search={}", q)
-		} else {
-			format!("{BASE_URL}/series?page={}", page)
-		};
-
-		let html = Request::get(&url)?.html()?;
+		let mut order_by = "latest";
+		let mut status = "All";
 		
-		let entries = html
-			.select("div.grid > div")
+		for filter in filters {
+			match filter {
+				FilterValue::Sort { id, index, .. } => {
+					if id == "orderBy" {
+						order_by = match index {
+							0 => "latest",
+							1 => "title",
+							2 => "created_at",
+							3 => "total_views",
+							_ => "latest",
+						};
+					}
+				}
+				FilterValue::Select { id, value, .. } => {
+					if id == "status" {
+						status = match value.as_str() {
+							"Ongoing" => "Ongoing",
+							"Completed" => "Completed",
+							"Hiatus" => "Hiatus",
+							"Dropped" => "Dropped",
+							_ => "All",
+						};
+					} else if id == "sort" {
+						// Fallback if Sort filter object isn't used but Select is
+						order_by = match value.as_str() {
+							"Title" => "title",
+							"New" => "created_at",
+							"Views" => "total_views",
+							_ => "latest",
+						};
+					}
+				}
+				_ => {}
+			}
+		}
+
+		let mut url = format!(
+			"{}/query?page={}&perPage=20&series_type=Comic&orderBy={}&adult=true&status={}&tags_ids=[]",
+			API_URL, page, order_by, status
+		);
+
+		if let Some(q) = query {
+			url.push_str(&format!("&query_string={}", q));
+		}
+
+		let json = Request::get(&url)?
+			.header("Referer", "https://luacomic.org/")
+			.header("Origin", "https://luacomic.org")
+			.json_owned::<SeriesResponse>()?;
+
+		let entries: Vec<Manga> = json.data
 			.into_iter()
-			.flatten()
-			.filter_map(|el: Element| {
-				let link_node = el.select_first("a[href^='/series/']");
-				let url = link_node?.attr("abs:href")?;
-				if url.is_empty() { return None; }
-				
-				let title = el.select_first("h5")?
-					.text()
-					.or_else(|| {
-						url.split("/series/").nth(1).map(Self::slug_to_title)
-					})?;
-					
-				if title.is_empty() { return None; }
-
-				let raw_cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
-				let cover = Self::get_clean_cover_url(raw_cover);
-				
-				let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
-
-				Some(Manga {
-					key,
-					title,
-					cover: Some(cover),
-					url: Some(url),
+			.map(|series| {
+				Manga {
+					key: format!("/series/{}", series.series_slug),
+					title: series.title,
+					cover: Some(Self::get_clean_cover_url(series.thumbnail)),
+					url: Some(format!("{}/series/{}", BASE_URL, series.series_slug)),
+					status: match series.status.as_str() {
+						"Ongoing" => MangaStatus::Ongoing,
+						"Completed" => MangaStatus::Completed,
+						"Hiatus" => MangaStatus::Hiatus,
+						"Dropped" => MangaStatus::Cancelled,
+						_ => MangaStatus::Unknown,
+					},
+					description: series.description,
 					..Default::default()
-				})
+				}
 			})
 			.collect();
 
+		let has_next_page = json.meta.current_page < json.meta.last_page;
+
 		Ok(MangaPageResult {
 			entries,
-			has_next_page: false,
+			has_next_page,
 		})
 	}
 
@@ -429,13 +465,21 @@ impl Home for LuaComic {
 
 impl ListingProvider for LuaComic {
 	fn get_manga_list(&self, listing: Listing, page: i32) -> Result<MangaPageResult> {
-		let _url = match listing.id.as_str() {
-			"Latest" => format!("{BASE_URL}/series?page={}&sort=latest", page),
-			"EditorsChoice" => format!("{BASE_URL}/series?page={}&sort=popular", page),
-			_ => format!("{BASE_URL}/series?page={}", page),
+		let sort_index = match listing.id.as_str() {
+			"Latest" => 0, // Maps to "latest"
+			"EditorsChoice" => 3, // Maps to "total_views"
+			_ => 0,
 		};
 		
-		self.get_search_manga_list(None, page, vec![])
+		self.get_search_manga_list(
+			None, 
+			page, 
+			vec![FilterValue::Sort { 
+				id: "orderBy".into(), 
+				index: sort_index, 
+				ascending: false 
+			}]
+		)
 	}
 }
 
