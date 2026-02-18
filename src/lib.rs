@@ -16,6 +16,42 @@ const BASE_URL: &str = "https://luacomic.org";
 
 struct LuaComic;
 
+impl LuaComic {
+	fn get_clean_cover_url(encoded: String) -> String {
+		if let Some(start) = encoded.find("url=") {
+			let rest = &encoded[start + 4..];
+			let end = rest.find('&').unwrap_or(rest.len());
+			let url_part = &rest[..end];
+			
+			let decoded = url_part
+				.replace("%3A", ":")
+				.replace("%2F", "/")
+				.replace("%3F", "?")
+				.replace("%3D", "=")
+				.replace("%26", "&")
+				.replace("%20", " ")
+				.replace("%2D", "-");
+			
+			return decoded;
+		}
+		encoded
+	}
+
+	fn slug_to_title(slug: &str) -> String {
+		slug.replace('-', " ")
+			.split_whitespace()
+			.map(|word| {
+				let mut chars = word.chars();
+				match chars.next() {
+					None => String::new(),
+					Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+				}
+			})
+			.collect::<Vec<String>>()
+			.join(" ")
+	}
+}
+
 impl Source for LuaComic {
 	fn new() -> Self {
 		set_rate_limit(2, 1, TimeUnit::Seconds);
@@ -45,10 +81,16 @@ impl Source for LuaComic {
 				let url = link_node?.attr("abs:href")?;
 				if url.is_empty() { return None; }
 				
-				let title = el.select_first("h5")?.text()?;
+				let title = el.select_first("h5")?
+					.text()
+					.or_else(|| {
+						url.split("/series/").nth(1).map(Self::slug_to_title)
+					})?;
+					
 				if title.is_empty() { return None; }
 
-				let cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+				let raw_cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+				let cover = Self::get_clean_cover_url(raw_cover);
 				
 				let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
 
@@ -79,7 +121,10 @@ impl Source for LuaComic {
 
 		if needs_details {
 			manga.title = html.select_first("h1.text-foreground").and_then(|e| e.text()).unwrap_or(manga.title);
-			manga.cover = html.select_first("div.rounded.overflow-hidden img").and_then(|e| e.attr("abs:src"));
+			
+			let raw_cover = html.select_first("div.rounded.overflow-hidden img").and_then(|e| e.attr("abs:src")).unwrap_or_default();
+			manga.cover = Some(Self::get_clean_cover_url(raw_cover));
+			
 			manga.description = html.select_first("meta[name='description']").and_then(|e| e.attr("content"));
 			
 			let status_str = html.select_first("span.uppercase").and_then(|e| e.text()).unwrap_or_default();
@@ -166,7 +211,7 @@ impl Source for LuaComic {
 						let clean = s.trim().trim_matches('"').replace("\\", "");
 						if clean.is_empty() { return None; }
 						Some(Page {
-							content: PageContent::url(clean),
+							content: PageContent::url(Self::get_clean_cover_url(clean.into())),
 							..Default::default()
 						})
 					})
@@ -192,7 +237,7 @@ impl Source for LuaComic {
 				if final_url.is_empty() { return None; }
 				
 				Some(Page {
-					content: PageContent::url(final_url),
+					content: PageContent::url(Self::get_clean_cover_url(final_url)),
 					..Default::default()
 				})
 			})
@@ -215,8 +260,15 @@ impl Home for LuaComic {
 				.filter_map(|el: Element| {
 					let link = el.select_first("a");
 					let url = link?.attr("abs:href")?;
-					let title = el.select_first("h5")?.text()?;
-					let cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+					
+					let title = el.select_first("h5")
+						.and_then(|e| e.text())
+						.or_else(|| {
+							url.split("/series/").nth(1).map(LuaComic::slug_to_title)
+						})?;
+						
+					let raw_cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+					let cover = LuaComic::get_clean_cover_url(raw_cover);
 					
 					if url.is_empty() || title.is_empty() { return None; }
 					
@@ -262,7 +314,9 @@ impl Home for LuaComic {
 							let link = el.select_first("a");
 							let manga_url = link?.attr("abs:href")?;
 							let manga_title = el.select_first("h5")?.text()?;
-							let cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+							
+							let raw_cover = el.select_first("img")?.attr("abs:src").unwrap_or_default();
+							let cover = LuaComic::get_clean_cover_url(raw_cover);
 							
 							if manga_url.is_empty() { return None; }
 							
