@@ -2,7 +2,7 @@
 use aidoku::{
 	Chapter, DeepLinkHandler, DeepLinkResult, FilterValue, Home, HomeComponent, HomeComponentValue,
 	HomeLayout, Listing, ListingProvider, Manga, MangaPageResult, MangaStatus, MangaWithChapter,
-	Page, PageContent, Result, Source,
+	Page, PageContent, Result, Source, Viewer,
 	alloc::{String, Vec, string::ToString, vec},
 	imports::{
 		html::{Element, Html},
@@ -174,6 +174,7 @@ impl Source for LuaComic {
 				"hiatus" => MangaStatus::Hiatus,
 				_ => MangaStatus::Unknown,
 			};
+			manga.viewer = Viewer::Webtoon;
 
 			if let Some(details_box) = html.select_first("div.space-y-2.rounded.p-5") {
 				let author = details_box.select("div.flex.justify-between")
