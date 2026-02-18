@@ -232,6 +232,7 @@ impl Source for LuaComic {
 							chapter_number: Some(chapter_number),
 							date_uploaded: Some(date_uploaded as i64),
 							url: Some(url),
+							locked: ch.price > 0,
 							..Default::default()
 						}
 					})

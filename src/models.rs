@@ -8,6 +8,7 @@ pub struct ApiChapter {
 	pub chapter_slug: String,
 	pub created_at: String,
 	pub chapter_title: Option<String>,
+	pub price: i32,
 	// pub chapter_thumbnail: Option<String>,
 }
 
