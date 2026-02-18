@@ -17,6 +17,18 @@
 		{
 			"id": "EditorsChoice",
 			"name": "Editor's Choice"
+		},
+		{
+			"id": "TrendingDaily",
+			"name": "Trending Daily"
+		},
+		{
+			"id": "TrendingWeekly",
+			"name": "Trending Weekly"
+		},
+		{
+			"id": "TrendingAll",
+			"name": "Trending All Time"
 		}
 	]
 }

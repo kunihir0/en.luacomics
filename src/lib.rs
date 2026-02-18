@@ -13,7 +13,7 @@ use aidoku::{
 };
 
 mod models;
-use models::{ApiChapter, SeriesResponse};
+use models::{ApiChapter, SeriesResponse, ApiSeries};
 
 const BASE_URL: &str = "https://luacomic.org";
 const API_URL: &str = "https://api.luacomic.org";
@@ -53,6 +53,24 @@ impl LuaComic {
 			})
 			.collect::<Vec<String>>()
 			.join(" ")
+	}
+
+	fn api_series_to_manga(series: ApiSeries) -> Manga {
+		Manga {
+			key: format!("/series/{}", series.series_slug),
+			title: series.title,
+			cover: Some(Self::get_clean_cover_url(series.thumbnail)),
+			url: Some(format!("{}/series/{}", BASE_URL, series.series_slug)),
+			status: match series.status.as_str() {
+				"Ongoing" => MangaStatus::Ongoing,
+				"Completed" => MangaStatus::Completed,
+				"Hiatus" => MangaStatus::Hiatus,
+				"Dropped" => MangaStatus::Cancelled,
+				_ => MangaStatus::Unknown,
+			},
+			description: series.description,
+			..Default::default()
+		}
 	}
 }
 
@@ -94,7 +112,6 @@ impl Source for LuaComic {
 							_ => "All",
 						};
 					} else if id == "sort" {
-						// Fallback if Sort filter object isn't used but Select is
 						order_by = match value.as_str() {
 							"Title" => "title",
 							"New" => "created_at",
@@ -123,23 +140,7 @@ impl Source for LuaComic {
 
 		let entries: Vec<Manga> = json.data
 			.into_iter()
-			.map(|series| {
-				Manga {
-					key: format!("/series/{}", series.series_slug),
-					title: series.title,
-					cover: Some(Self::get_clean_cover_url(series.thumbnail)),
-					url: Some(format!("{}/series/{}", BASE_URL, series.series_slug)),
-					status: match series.status.as_str() {
-						"Ongoing" => MangaStatus::Ongoing,
-						"Completed" => MangaStatus::Completed,
-						"Hiatus" => MangaStatus::Hiatus,
-						"Dropped" => MangaStatus::Cancelled,
-						_ => MangaStatus::Unknown,
-					},
-					description: series.description,
-					..Default::default()
-				}
-			})
+			.map(Self::api_series_to_manga)
 			.collect();
 
 		let has_next_page = json.meta.current_page < json.meta.last_page;
@@ -213,7 +214,6 @@ impl Source for LuaComic {
 							.parse::<f32>()
 							.unwrap_or_default();
 
-						// Parse ISO 8601 date (2026-02-17T16:06:35.346Z)
 						let date_str = ch.created_at.split('T').next().unwrap_or("");
 						let date_uploaded = parse_date(date_str, "yyyy-MM-dd").unwrap_or_default();
 
@@ -252,15 +252,12 @@ impl Source for LuaComic {
 		
 		let html = Html::parse(response.as_bytes())?;
 		
-		// First try: link[rel="preload"][as="image"]
-		// This seems to be the most reliable way for the current Next.js SSR/SSG structure
 		let mut pages: Vec<Page> = html.select("link[rel='preload'][as='image']")
 			.into_iter()
 			.flatten()
 			.filter_map(|el| {
 				let url = el.attr("href")?;
 				if url.is_empty() { return None; }
-				// Filter out non-chapter images like logo/icon if possible, but usually chapter images are the bulk
 				if url.contains("/uploads/series/") || url.contains("media.luacomic.org") {
 					Some(Page {
 						content: PageContent::url(Self::get_clean_cover_url(url)),
@@ -276,7 +273,6 @@ impl Source for LuaComic {
 			return Ok(pages);
 		}
 
-		// Fallback: Original JSON extraction logic (kept just in case, but cleaned up)
 		let marker = r#""chapter_data":{"images":["#;
 		if let Some(start_idx) = response.find(marker) {
 			let array_start = start_idx + marker.len();
@@ -299,7 +295,6 @@ impl Source for LuaComic {
 			}
 		}
 
-		// Fallback 2: img tags in div (older structure)
 		pages = html.select("div.flex.flex-col.justify-center.items-center > img")
 			.into_iter()
 			.flatten()
@@ -366,12 +361,10 @@ impl Home for LuaComic {
 
 		if let Some(sections) = html.select("div.col-span-12.rounded.space-y-4.container") {
 			for section in sections {
-				let section_node = section;
-				
-				let header = section_node.select_first("h1").and_then(|e| e.text()).unwrap_or_default();
+				let header = section.select_first("h1").and_then(|e| e.text()).unwrap_or_default();
 				
 				if header.contains("Editor's choice") {
-					let entries = parse_grid(section_node);
+					let entries = parse_grid(section);
 					components.push(HomeComponent {
 						title: Some("Editor's Choice".into()),
 						subtitle: None,
@@ -385,7 +378,7 @@ impl Home for LuaComic {
 						},
 					});
 				} else if header.contains("Latest Updates") {
-					let entries = section_node
+					let entries = section
 						.select("div.grid > div")
 						.into_iter()
 						.flatten()
@@ -467,9 +460,38 @@ impl Home for LuaComic {
 
 impl ListingProvider for LuaComic {
 	fn get_manga_list(&self, listing: Listing, page: i32) -> Result<MangaPageResult> {
+		if listing.id.starts_with("Trending") {
+			let type_param = match listing.id.as_str() {
+				"TrendingDaily" => "daily",
+				"TrendingWeekly" => "weekly",
+				"TrendingAll" => "all",
+				_ => "weekly",
+			};
+			let url = format!("{}/trending?type={}", API_URL, type_param);
+			
+			let response = Request::get(&url)?
+				.header("Referer", "https://luacomic.org/")
+				.header("Origin", "https://luacomic.org")
+				.json_owned::<Vec<ApiSeries>>();
+
+			if let Ok(series_list) = response {
+				let entries: Vec<Manga> = series_list
+					.into_iter()
+					.map(LuaComic::api_series_to_manga)
+					.collect();
+				
+				return Ok(MangaPageResult {
+					entries,
+					has_next_page: false,
+				});
+			} else {
+				return Ok(MangaPageResult::default());
+			}
+		}
+
 		let sort_index = match listing.id.as_str() {
-			"Latest" => 0, // Maps to "latest"
-			"EditorsChoice" => 3, // Maps to "total_views"
+			"Latest" => 0, // latest
+			"EditorsChoice" => 3, // total_views
 			_ => 0,
 		};
 		
