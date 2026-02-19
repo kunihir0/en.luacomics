@@ -394,7 +394,8 @@ impl Home for LuaComic {
 			}
 
 			// 2. Recommended / New (Second Section)
-			if let Some(recommended_section) = html.select_first("div.col-span-12.mt-4") {
+			// Changed selector from div.col-span-12.mt-4 to div.embla to avoid grabbing the first carousel container
+			if let Some(recommended_section) = html.select_first("div.embla") {
 				let entries: Vec<Manga> = recommended_section
 					.select("div.embla__slide")
 					.into_iter()
@@ -431,7 +432,7 @@ impl Home for LuaComic {
 				}
 			}
 
-			// 3. Editor's Choice scraping - Relaxed selector
+			// 3. Editor's Choice scraping
 			if let Some(sections) = html.select("div.container") {
 				for section in sections {
 					let header = section.select_first("h1").and_then(|e| e.text()).unwrap_or_default();
