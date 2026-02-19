@@ -250,8 +250,55 @@ impl Source for LuaComic {
 		let url = format!("{}{}", BASE_URL, chapter.key);
 		let response = Request::get(&url)?.string()?;
 		
+		// 1. Try JSON extraction first (contains full list)
+		// Check for escaped JSON first: \"chapter_data\":{\"images\":[
+		let marker_escaped = r#"\"chapter_data\":{\"images\":["#;
+		if let Some(start_idx) = response.find(marker_escaped) {
+			let array_start = start_idx + marker_escaped.len();
+			if let Some(array_end) = response[array_start..].find("]") {
+				let json_array = &response[array_start..array_start + array_end];
+				let pages: Vec<Page> = json_array.split(',')
+					.filter_map(|s: &str| {
+						// Clean up escaped quotes and backslashes
+						let clean = s.trim().replace("\\\"", "").replace("\"", "").replace("\\", "");
+						if clean.is_empty() { return None; }
+						Some(Page {
+							content: PageContent::url(Self::get_clean_cover_url(clean)),
+							..Default::default()
+						})
+					})
+					.collect();
+				if !pages.is_empty() {
+					return Ok(pages);
+				}
+			}
+		}
+
+		// Check for unescaped JSON: "chapter_data":{"images":[
+		let marker_unescaped = r#""chapter_data":{"images":["#;
+		if let Some(start_idx) = response.find(marker_unescaped) {
+			let array_start = start_idx + marker_unescaped.len();
+			if let Some(array_end) = response[array_start..].find("]") {
+				let json_array = &response[array_start..array_start + array_end];
+				let pages: Vec<Page> = json_array.split(',')
+					.filter_map(|s: &str| {
+						let clean = s.trim().trim_matches('"').replace("\\", "");
+						if clean.is_empty() { return None; }
+						Some(Page {
+							content: PageContent::url(Self::get_clean_cover_url(clean)),
+							..Default::default()
+						})
+					})
+					.collect();
+				if !pages.is_empty() {
+					return Ok(pages);
+				}
+			}
+		}
+
 		let html = Html::parse(response.as_bytes())?;
 		
+		// 2. Try link[rel="preload"] (Fall back, might be partial)
 		let mut pages: Vec<Page> = html.select("link[rel='preload'][as='image']")
 			.into_iter()
 			.flatten()
@@ -273,28 +320,7 @@ impl Source for LuaComic {
 			return Ok(pages);
 		}
 
-		let marker = r#""chapter_data":{"images":["#;
-		if let Some(start_idx) = response.find(marker) {
-			let array_start = start_idx + marker.len();
-			if let Some(array_end) = response[array_start..].find("]") {
-				let json_array = &response[array_start..array_start + array_end];
-				
-				pages = json_array.split(',')
-					.filter_map(|s: &str| {
-						let clean = s.trim().trim_matches('"').replace("\\", "");
-						if clean.is_empty() { return None; }
-						Some(Page {
-							content: PageContent::url(Self::get_clean_cover_url(clean.into())),
-							..Default::default()
-						})
-					})
-					.collect();
-				if !pages.is_empty() {
-					return Ok(pages);
-				}
-			}
-		}
-
+		// 3. Fallback to img tags
 		pages = html.select("div.flex.flex-col.justify-center.items-center > img")
 			.into_iter()
 			.flatten()
