@@ -26,6 +26,7 @@ pub struct ApiSeries {
 	pub series_slug: String,
 	pub thumbnail: String,
 	pub status: String,
+	pub tags: Option<Vec<String>>,
 	// pub total_views: i32,
 	// pub rating: Option<f32>,
 }

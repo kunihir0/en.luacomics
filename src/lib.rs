@@ -1,12 +1,12 @@
 #![no_std]
 use aidoku::{
 	Chapter, DeepLinkHandler, DeepLinkResult, FilterValue, Home, HomeComponent, HomeComponentValue,
-	HomeLayout, Listing, ListingProvider, Manga, MangaPageResult, MangaStatus, MangaWithChapter,
+	HomeLayout, Listing, ListingProvider, Manga, MangaPageResult, MangaStatus,
 	Page, PageContent, Result, Source, Viewer,
 	alloc::{String, Vec, string::ToString, vec},
 	imports::{
 		html::{Element, Html},
-		net::{Request, RequestError, Response, TimeUnit, set_rate_limit},
+		net::{Request, TimeUnit, set_rate_limit},
 		std::parse_date,
 	},
 	prelude::*,
@@ -69,6 +69,7 @@ impl LuaComic {
 				_ => MangaStatus::Unknown,
 			},
 			description: series.description,
+			tags: series.tags,
 			..Default::default()
 		}
 	}
@@ -250,8 +251,6 @@ impl Source for LuaComic {
 		let url = format!("{}{}", BASE_URL, chapter.key);
 		let response = Request::get(&url)?.string()?;
 		
-		// 1. Try JSON extraction first (contains full list)
-		// Check for escaped JSON first: \"chapter_data\":{\"images\":[
 		let marker_escaped = r#"\"chapter_data\":{\"images\":["#;
 		if let Some(start_idx) = response.find(marker_escaped) {
 			let array_start = start_idx + marker_escaped.len();
@@ -259,7 +258,6 @@ impl Source for LuaComic {
 				let json_array = &response[array_start..array_start + array_end];
 				let pages: Vec<Page> = json_array.split(',')
 					.filter_map(|s: &str| {
-						// Clean up escaped quotes and backslashes
 						let clean = s.trim().replace("\\\"", "").replace("\"", "").replace("\\", "");
 						if clean.is_empty() { return None; }
 						Some(Page {
@@ -274,7 +272,6 @@ impl Source for LuaComic {
 			}
 		}
 
-		// Check for unescaped JSON: "chapter_data":{"images":[
 		let marker_unescaped = r#""chapter_data":{"images":["#;
 		if let Some(start_idx) = response.find(marker_unescaped) {
 			let array_start = start_idx + marker_unescaped.len();
@@ -298,7 +295,6 @@ impl Source for LuaComic {
 
 		let html = Html::parse(response.as_bytes())?;
 		
-		// 2. Try link[rel="preload"] (Fall back, might be partial)
 		let mut pages: Vec<Page> = html.select("link[rel='preload'][as='image']")
 			.into_iter()
 			.flatten()
@@ -320,7 +316,6 @@ impl Source for LuaComic {
 			return Ok(pages);
 		}
 
-		// 3. Fallback to img tags
 		pages = html.select("div.flex.flex-col.justify-center.items-center > img")
 			.into_iter()
 			.flatten()
@@ -350,14 +345,15 @@ impl Source for LuaComic {
 impl Home for LuaComic {
 	fn get_home(&self) -> Result<HomeLayout> {
 		let mut components = Vec::new();
+		let mut featured_mangas: Vec<Manga> = Vec::new();
+		let mut recommended_mangas: Vec<Manga> = Vec::new();
 
-		// Fetch Home Page for Scraping
 		let home_html = Request::get(BASE_URL)?.html().ok();
 
 		if let Some(html) = home_html {
-			// 1. Featured (Top Carousel)
+			// 1. Featured
 			if let Some(featured_carousel) = html.select_first("div[role='region'][aria-roledescription='carousel']") {
-				let entries: Vec<Manga> = featured_carousel
+				featured_mangas = featured_carousel
 					.select("a[href^='/series/']")
 					.into_iter()
 					.flatten()
@@ -365,12 +361,9 @@ impl Home for LuaComic {
 						let url = el.attr("abs:href")?;
 						let raw_cover = el.select_first("img")?.attr("abs:src")?;
 						let cover = LuaComic::get_clean_cover_url(raw_cover);
-						
 						let slug = url.split("/series/").nth(1)?;
 						let title = LuaComic::slug_to_title(slug);
-						
 						let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
-						
 						Some(Manga {
 							key,
 							title,
@@ -380,36 +373,21 @@ impl Home for LuaComic {
 						})
 					})
 					.collect();
-				
-				if !entries.is_empty() {
-					components.push(HomeComponent {
-						title: Some("Featured".into()),
-						subtitle: None,
-						value: HomeComponentValue::Scroller {
-							entries: entries.into_iter().map(Into::into).collect(),
-							listing: None,
-						},
-					});
-				}
 			}
 
-			// 2. Recommended / New (Second Section)
-			// Changed selector from div.col-span-12.mt-4 to div.embla to avoid grabbing the first carousel container
+			// 2. Recommended
 			if let Some(recommended_section) = html.select_first("div.embla") {
-				let entries: Vec<Manga> = recommended_section
+				recommended_mangas = recommended_section
 					.select("div.embla__slide")
 					.into_iter()
 					.flatten()
 					.filter_map(|el| {
 						let link = el.select_first("a")?;
 						let url = link.attr("abs:href")?;
-						
 						let title = el.select_first("h5")?.text()?;
 						let raw_cover = el.select_first("img")?.attr("abs:src")?;
 						let cover = LuaComic::get_clean_cover_url(raw_cover);
-						
 						let key = url.strip_prefix(BASE_URL).unwrap_or(&url).to_string();
-						
 						Some(Manga {
 							key,
 							title,
@@ -419,20 +397,9 @@ impl Home for LuaComic {
 						})
 					})
 					.collect();
-
-				if !entries.is_empty() {
-					components.push(HomeComponent {
-						title: Some("Recommended".into()),
-						subtitle: None,
-						value: HomeComponentValue::Scroller {
-							entries: entries.into_iter().map(Into::into).collect(),
-							listing: None,
-						},
-					});
-				}
 			}
 
-			// 3. Editor's Choice scraping
+			// 3. Editor's Choice
 			if let Some(sections) = html.select("div.container") {
 				for section in sections {
 					let header = section.select_first("h1").and_then(|e| e.text()).unwrap_or_default();
@@ -476,89 +443,160 @@ impl Home for LuaComic {
 			}
 		}
 
-		// Fetch Trending and Latest via API
-		let requests: [core::result::Result<Response, RequestError>; 4] = Request::send_all([
-			Request::get(format!("{}/trending?type=daily", API_URL))
-				.expect("failed")
-				.header("Referer", "https://luacomic.org/")
-				.header("Origin", "https://luacomic.org"),
-			Request::get(format!("{}/trending?type=weekly", API_URL))
-				.expect("failed")
-				.header("Referer", "https://luacomic.org/")
-				.header("Origin", "https://luacomic.org"),
-			Request::get(format!("{}/trending?type=all", API_URL))
-				.expect("failed")
-				.header("Referer", "https://luacomic.org/")
-				.header("Origin", "https://luacomic.org"),
-			Request::get(format!("{}/query?page=1&perPage=20&series_type=Comic&orderBy=latest&adult=true&status=All&tags_ids=[]", API_URL))
-				.expect("failed")
-				.header("Referer", "https://luacomic.org/")
-				.header("Origin", "https://luacomic.org"),
-		])
-		.try_into()
-		.expect("requests array size mismatch");
+		let mut requests: Vec<Request> = Vec::new();
+		let featured_count = featured_mangas.len();
+		let recommended_count = recommended_mangas.len();
 
-		let [daily_res, weekly_res, all_res, latest_res] = requests;
+		for manga in &featured_mangas {
+			let slug = manga.key.replace("/series/", "");
+			requests.push(Request::get(format!("{}/query?series_slug={}&page=1&perPage=1", API_URL, slug))
+				.expect("failed")
+				.header("Referer", "https://luacomic.org/")
+				.header("Origin", "https://luacomic.org"));
+		}
 
-		// Helper to process trending response
-		let process_trending = |res: core::result::Result<Response, RequestError>, title: &str, id: &str| {
-			if let Ok(mut response) = res {
+		for manga in &recommended_mangas {
+			let slug = manga.key.replace("/series/", "");
+			requests.push(Request::get(format!("{}/query?series_slug={}&page=1&perPage=1", API_URL, slug))
+				.expect("failed")
+				.header("Referer", "https://luacomic.org/")
+				.header("Origin", "https://luacomic.org"));
+		}
+
+		requests.push(Request::get(format!("{}/trending?type=daily", API_URL)).expect("failed").header("Referer", "https://luacomic.org/"));
+		requests.push(Request::get(format!("{}/trending?type=weekly", API_URL)).expect("failed").header("Referer", "https://luacomic.org/"));
+		requests.push(Request::get(format!("{}/trending?type=all", API_URL)).expect("failed").header("Referer", "https://luacomic.org/"));
+		requests.push(Request::get(format!("{}/query?page=1&perPage=20&series_type=Comic&orderBy=latest&adult=true&status=All&tags_ids=[]", API_URL)).expect("failed").header("Referer", "https://luacomic.org/"));
+
+		let mut results = Request::send_all(requests);
+
+		// Process Featured
+		for (i, manga) in featured_mangas.iter_mut().enumerate() {
+			if i < results.len() {
+				if let Ok(response) = &mut results[i] {
+					if let Ok(json) = response.get_json::<SeriesResponse>() {
+						if let Some(series) = json.data.first() {
+							manga.description = series.description.clone();
+							manga.tags = series.tags.clone();
+						}
+					}
+				}
+			}
+		}
+
+		// Process Recommended
+		let offset = featured_count;
+		for (i, manga) in recommended_mangas.iter_mut().enumerate() {
+			let idx = offset + i;
+			if idx < results.len() {
+				if let Ok(response) = &mut results[idx] {
+					if let Ok(json) = response.get_json::<SeriesResponse>() {
+						if let Some(series) = json.data.first() {
+							manga.description = series.description.clone();
+							manga.tags = series.tags.clone();
+						}
+					}
+				}
+			}
+		}
+
+		if !featured_mangas.is_empty() {
+			components.insert(0, HomeComponent {
+				title: Some("Featured".into()),
+				subtitle: None,
+				value: HomeComponentValue::BigScroller {
+					entries: featured_mangas,
+					auto_scroll_interval: Some(3.0),
+				},
+			});
+		}
+
+		if !recommended_mangas.is_empty() {
+			let idx = if !components.is_empty() && components[0].title.as_deref() == Some("Featured") { 1 } else { 0 };
+			components.insert(idx, HomeComponent {
+				title: Some("Recommended".into()),
+				subtitle: None,
+				value: HomeComponentValue::BigScroller {
+					entries: recommended_mangas,
+					auto_scroll_interval: Some(3.0),
+				},
+			});
+		}
+
+		let trending_start = offset + recommended_count;
+		
+		// Inline trending processing to avoid borrow checker issues with `results`
+		if trending_start < results.len() {
+			if let Ok(response) = &mut results[trending_start] {
 				if let Ok(series_list) = response.get_json::<Vec<ApiSeries>>() {
-					let entries: Vec<Manga> = series_list
-						.into_iter()
-						.map(LuaComic::api_series_to_manga)
-						.collect();
-					
+					let entries: Vec<Manga> = series_list.into_iter().map(LuaComic::api_series_to_manga).collect();
 					if !entries.is_empty() {
-						return Some(HomeComponent {
-							title: Some(title.into()),
+						components.push(HomeComponent {
+							title: Some("Trending Today".into()),
 							subtitle: None,
 							value: HomeComponentValue::Scroller {
 								entries: entries.into_iter().map(Into::into).collect(),
-								listing: Some(Listing {
-									id: id.into(),
-									name: title.into(),
-									..Default::default()
-								})
+								listing: Some(Listing { id: "TrendingDaily".into(), name: "Trending Today".into(), ..Default::default() })
 							},
 						});
 					}
 				}
 			}
-			None
-		};
+		}
+		if trending_start + 1 < results.len() {
+			if let Ok(response) = &mut results[trending_start + 1] {
+				if let Ok(series_list) = response.get_json::<Vec<ApiSeries>>() {
+					let entries: Vec<Manga> = series_list.into_iter().map(LuaComic::api_series_to_manga).collect();
+					if !entries.is_empty() {
+						components.push(HomeComponent {
+							title: Some("Trending This Week".into()),
+							subtitle: None,
+							value: HomeComponentValue::Scroller {
+								entries: entries.into_iter().map(Into::into).collect(),
+								listing: Some(Listing { id: "TrendingWeekly".into(), name: "Trending This Week".into(), ..Default::default() })
+							},
+						});
+					}
+				}
+			}
+		}
+		if trending_start + 2 < results.len() {
+			if let Ok(response) = &mut results[trending_start + 2] {
+				if let Ok(series_list) = response.get_json::<Vec<ApiSeries>>() {
+					let entries: Vec<Manga> = series_list.into_iter().map(LuaComic::api_series_to_manga).collect();
+					if !entries.is_empty() {
+						components.push(HomeComponent {
+							title: Some("Trending All Time".into()),
+							subtitle: None,
+							value: HomeComponentValue::Scroller {
+								entries: entries.into_iter().map(Into::into).collect(),
+								listing: Some(Listing { id: "TrendingAll".into(), name: "Trending All Time".into(), ..Default::default() })
+							},
+						});
+					}
+				}
+			}
+		}
 
-		if let Some(comp) = process_trending(daily_res, "Trending Today", "TrendingDaily") {
-			components.push(comp);
-		}
-		if let Some(comp) = process_trending(weekly_res, "Trending This Week", "TrendingWeekly") {
-			components.push(comp);
-		}
-		if let Some(comp) = process_trending(all_res, "Trending All Time", "TrendingAll") {
-			components.push(comp);
-		}
-
-		// Process Latest
-		if let Ok(mut response) = latest_res {
-			if let Ok(json) = response.get_json::<SeriesResponse>() {
-				let entries: Vec<Manga> = json.data
-					.into_iter()
-					.map(LuaComic::api_series_to_manga)
-					.collect();
-				
-				if !entries.is_empty() {
-					components.push(HomeComponent {
-						title: Some("Latest Updates".into()),
-						subtitle: None,
-						value: HomeComponentValue::Scroller {
-							entries: entries.into_iter().map(Into::into).collect(),
-							listing: Some(Listing {
-								id: "Latest".into(),
-								name: "Latest Updates".into(),
-								..Default::default()
-							})
-						},
-					});
+		let latest_idx = trending_start + 3;
+		if latest_idx < results.len() {
+			if let Ok(response) = &mut results[latest_idx] {
+				if let Ok(json) = response.get_json::<SeriesResponse>() {
+					let entries: Vec<Manga> = json.data.into_iter().map(LuaComic::api_series_to_manga).collect();
+					if !entries.is_empty() {
+						components.push(HomeComponent {
+							title: Some("Latest Updates".into()),
+							subtitle: None,
+							value: HomeComponentValue::Scroller {
+								entries: entries.into_iter().map(Into::into).collect(),
+								listing: Some(Listing {
+									id: "Latest".into(),
+									name: "Latest Updates".into(),
+									..Default::default()
+								})
+							},
+						});
+					}
 				}
 			}
 		}
