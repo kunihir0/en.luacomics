@@ -77,7 +77,7 @@ impl LuaComic {
 
 impl Source for LuaComic {
 	fn new() -> Self {
-		set_rate_limit(2, 1, TimeUnit::Seconds);
+		set_rate_limit(10, 1, TimeUnit::Seconds);
 		Self
 	}
 
@@ -506,7 +506,7 @@ impl Home for LuaComic {
 				subtitle: None,
 				value: HomeComponentValue::BigScroller {
 					entries: featured_mangas,
-					auto_scroll_interval: Some(3.0),
+					auto_scroll_interval: Some(6.0),
 				},
 			});
 		}
@@ -518,7 +518,7 @@ impl Home for LuaComic {
 				subtitle: None,
 				value: HomeComponentValue::BigScroller {
 					entries: recommended_mangas,
-					auto_scroll_interval: Some(3.0),
+					auto_scroll_interval: Some(6.0),
 				},
 			});
 		}
